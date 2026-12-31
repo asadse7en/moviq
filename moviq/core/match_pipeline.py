@@ -3,7 +3,10 @@ from .matching import is_confident, is_year_like_title, rank, score
 from .matching import to_choice, to_tv_choice, year_of
 from .naming import norm, similarity
 from .providers.ids import provider_of
-from .show_resolver import ShowResolver, ShowState
+from .show_resolver import (
+    ShowResolver, ShowResult, ShowState, season_title_matches,
+    short_name_matches, trailing_short_titles,
+)
 from .. import trace
 
 
@@ -177,6 +180,82 @@ def match_tv_items(
             remaining -= count
         return None
 
+    def retry_shortened_resolution(item):
+        season_number = getattr(item, "season_number", None)
+        episode_number = getattr(item, "episode_number", None)
+        if not (
+            isinstance(season_number, int)
+            and isinstance(episode_number, int)
+        ):
+            return None
+        for shortened in trailing_short_titles(item.query or ""):
+            if isinstance(show_resolver, ShowResolver):
+                retried = show_resolver.resolve_show(
+                    shortened,
+                    item.year,
+                    operation_cache,
+                    season_hint=getattr(item, "season_hint", None),
+                    episode_number=episode_number,
+                    season_number=season_number,
+                )
+            else:
+                retried = show_resolver.resolve_show(
+                    shortened, item.year, operation_cache,
+                )
+            if retried.state != ShowState.RESOLVED:
+                continue
+            show_id = retried.tmdb_id
+            if not isinstance(show_id, int):
+                continue
+            candidate = dict(retried.candidate or {})
+            candidate.update({
+                "id": show_id,
+                "name": retried.name,
+                "year": retried.year,
+            })
+
+            try:
+                details = tmdb.tv(show_id) or {}
+                season_data = tmdb.season(show_id, season_number) or {}
+            except Exception:
+                continue
+            season_names = [
+                season.get("name")
+                for season in details.get("seasons") or []
+                if season.get("season_number") == season_number
+                and season.get("name")
+            ]
+            if season_data.get("name"):
+                season_names.append(season_data["name"])
+            episode_exists = any(
+                episode.get("episode_number") == episode_number
+                for episode in season_data.get("episodes") or []
+            )
+            if episode_exists and any(
+                season_title_matches(item.query, candidate, season_name)
+                for season_name in season_names
+            ):
+                candidate["_season_subtitle_match"] = True
+                return ShowResult(
+                    ShowState.RESOLVED,
+                    show_id,
+                    retried.name,
+                    retried.year,
+                    1.0,
+                    candidate=candidate,
+                )
+            if episode_exists and short_name_matches(item.query, candidate):
+                candidate["_short_name_match"] = True
+                return ShowResult(
+                    ShowState.RESOLVED,
+                    show_id,
+                    retried.name,
+                    retried.year,
+                    0.5,
+                    candidate=candidate,
+                )
+        return None
+
     results = []
     for item in items:
         item.match_method = None
@@ -199,10 +278,15 @@ def match_tv_items(
             )
         item.show_result = resolved
         if resolved.state == ShowState.NOT_FOUND:
-            _append_result(
-                results, item, ("nomatch", None, ""), on_item_complete,
-            )
-            continue
+            retried = retry_shortened_resolution(item)
+            if retried is not None:
+                resolved = retried
+                item.show_result = resolved
+            else:
+                _append_result(
+                    results, item, ("nomatch", None, ""), on_item_complete,
+                )
+                continue
         if resolved.state == ShowState.ERROR:
             _append_result(
                 results, item, (
@@ -217,6 +301,14 @@ def match_tv_items(
             "name": resolved.name,
             "year": resolved.year,
         })
+        season_subtitle_match = bool(
+            show.get("_season_subtitle_match")
+        )
+        short_name_match = bool(show.get("_short_name_match"))
+        if season_subtitle_match:
+            item.match_method = "season subtitle"
+        elif short_name_match:
+            item.match_method = "short show name"
         show_id = resolved.tmdb_id
         is_anilist = provider_of(show_id) == "anilist"
         provider_season_number = 1 if is_anilist else None
@@ -271,9 +363,14 @@ def match_tv_items(
             )
             status = (
                 "auto"
-                if resolved.confidence >= threshold
-                and episode_title and not show.get("offline")
-                and not season_mismatch and not resolved.ambiguous
+                if (
+                    season_subtitle_match
+                    or (
+                        resolved.confidence >= threshold
+                        and episode_title and not show.get("offline")
+                        and not season_mismatch and not resolved.ambiguous
+                    )
+                )
                 else "review"
             )
             reason = review_reason(
@@ -348,8 +445,13 @@ def match_tv_items(
             )
             confident = resolved.confidence >= threshold
             status = (
-                "auto" if confident and not season_mismatch
-                and not resolved.ambiguous else "review"
+                "auto" if (
+                    season_subtitle_match
+                    or (
+                        confident and not season_mismatch
+                        and not resolved.ambiguous
+                    )
+                ) else "review"
             )
             reason = review_reason(
                 choice, item.query, item.year, [choice], threshold, True,
@@ -609,8 +711,13 @@ def match_tv_items(
         )
         confident = resolved.confidence >= threshold
         status = (
-            "auto" if confident and episode_title
-            and not season_mismatch and not resolved.ambiguous else "review"
+            "auto" if (
+                season_subtitle_match
+                or (
+                    confident and episode_title
+                    and not season_mismatch and not resolved.ambiguous
+                )
+            ) else "review"
         )
         error = "" if episode_title else (
             "TMDB episode title unavailable; review this "

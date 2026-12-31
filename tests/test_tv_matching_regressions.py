@@ -5,7 +5,9 @@ from unittest.mock import Mock, patch
 
 from moviq.core.match_pipeline import match_tv_items
 from moviq.core.models import Item
-from moviq.core.show_resolver import ShowResolver, ShowState
+from moviq.core.show_resolver import (
+    ShowResolver, ShowResult, ShowState,
+)
 from moviq.core.tmdb import TMDBError, TMDBOperationCache
 
 
@@ -260,6 +262,112 @@ class ShowSearchRegressionTests(unittest.TestCase):
         self.assertIn("top_candidates", stages)
         end.assert_called_once()
         self.assertEqual(result[0][0], "error")
+
+    def test_season_subtitle_shortened_title_is_auto_matched(self):
+        item = Item(
+            Path("Harry Potter and the Philosophers Stone.S01E01.mkv"),
+            Path("TV"),
+            "tv",
+        )
+        item.query = "Harry Potter and the Philosophers Stone"
+        item.season_number = 1
+        item.episode_number = 1
+
+        class Resolver:
+            def __init__(self):
+                self.queries = []
+
+            def resolve_show(self, title, _year, _cache):
+                self.queries.append(title)
+                if title == "Harry Potter":
+                    return ShowResult(
+                        ShowState.RESOLVED,
+                        1,
+                        "Harry Potter",
+                        2001,
+                        1.0,
+                        candidate={
+                            "id": 1,
+                            "name": "Harry Potter",
+                            "first_air_date": "2001-01-01",
+                        },
+                    )
+                return ShowResult(ShowState.NOT_FOUND)
+
+        class FakeTMDB:
+            def tv(self, _show_id):
+                return {"seasons": [{
+                    "season_number": 1,
+                    "name": "Harry Potter and the Philosopher's Stone",
+                }]}
+
+            def season(self, _show_id, _season_number):
+                return {"episodes": [{
+                    "season_number": 1,
+                    "episode_number": 1,
+                    "name": "The Boy Who Lived",
+                }]}
+
+        resolver = Resolver()
+        result = match_tv_items(
+            FakeTMDB(), resolver, [item], None, 0.9,
+            lambda *_args: "partial",
+        )[0]
+
+        self.assertIn("Harry Potter", resolver.queries)
+        self.assertEqual(result[0], "auto")
+        self.assertEqual(result[1]["title"], "Harry Potter")
+        self.assertEqual(result[1]["episode_title"], "The Boy Who Lived")
+
+    def test_season_subtitle_short_show_only_is_reviewed(self):
+        item = Item(
+            Path("Harry Potter and the Goblet of Fire.S01E01.mkv"),
+            Path("TV"),
+            "tv",
+        )
+        item.query = "Harry Potter and the Goblet of Fire"
+        item.season_number = 1
+        item.episode_number = 1
+
+        class Resolver:
+            def resolve_show(self, title, _year, _cache):
+                if title == "Harry Potter":
+                    return ShowResult(
+                        ShowState.RESOLVED,
+                        1,
+                        "Harry Potter",
+                        2001,
+                        1.0,
+                        candidate={
+                            "id": 1,
+                            "name": "Harry Potter",
+                            "first_air_date": "2001-01-01",
+                        },
+                    )
+                return ShowResult(ShowState.NOT_FOUND)
+
+        class FakeTMDB:
+            def tv(self, _show_id):
+                return {"seasons": [{
+                    "season_number": 1,
+                    "name": "Philosopher's Stone",
+                }]}
+
+            def season(self, _show_id, _season_number):
+                return {"episodes": [{
+                    "season_number": 1,
+                    "episode_number": 1,
+                    "name": "Pilot",
+                }]}
+
+        result = match_tv_items(
+            FakeTMDB(), Resolver(), [item], None, 0.9,
+            lambda *_args: "partial",
+        )[0]
+
+        self.assertEqual(result[0], "review")
+        self.assertEqual(result[1]["title"], "Harry Potter")
+        self.assertEqual(result[1]["episode_title"], "Pilot")
 
 
 if __name__ == "__main__":

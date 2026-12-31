@@ -143,6 +143,117 @@ def _separate_year(title, year):
     return clean_title, year if year is not None else embedded_year
 
 
+def trailing_short_titles(title):
+    """Return descending title prefixes, keeping at least two words."""
+    words = re.findall(r"\w+", title or "", flags=re.UNICODE)
+    if len(words) < 2:
+        return []
+    shortened = []
+    while len(words) > 2:
+        words = words[:-1]
+        candidate = " ".join(words).strip()
+        if (
+            candidate
+            and len(re.findall(r"\w+", candidate, flags=re.UNICODE)) >= 2
+            and words[-1].casefold() not in {"and", "the", "of"}
+        ):
+            shortened.append(candidate)
+    return shortened
+
+
+def normalize_season_title(title):
+    title = str(title or "").replace("\u2019", "").replace("'", "")
+    title = title.replace("&", " and ")
+    title = " ".join(re.findall(r"\w+", title.casefold(), flags=re.UNICODE))
+    return fold_diacritics(title)
+
+
+def _title_words(title):
+    return normalize_season_title(title).split()
+
+
+def _strip_leading_show_name(title, show_names):
+    words = _title_words(title)
+    show_word_sets = [
+        _title_words(show_name)
+        for show_name in show_names
+        if normalize_season_title(show_name)
+    ]
+    for show_words in show_word_sets:
+        if show_words and words[:len(show_words)] == show_words:
+            words = words[len(show_words):]
+            break
+    while words and words[0] in {"and", "the", "of"}:
+        words = words[1:]
+    return " ".join(words)
+
+
+def _titles_match(left, right, threshold=0.92):
+    left = normalize_season_title(left)
+    right = normalize_season_title(right)
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    return SequenceMatcher(None, left, right).ratio() >= threshold
+
+
+def season_title_matches(original_title, candidate, season_name):
+    show_names = [
+        candidate.get(field)
+        for field in ("name", "title", "original_name", "native_name")
+        if candidate.get(field)
+    ]
+    season_name = str(season_name or "").strip()
+    if not season_name:
+        return False
+
+    original_normalized = normalize_season_title(original_title)
+    season_normalized = normalize_season_title(season_name)
+    if _titles_match(original_normalized, season_normalized):
+        return True
+
+    for show_name in show_names:
+        show_season = " ".join(
+            part for part in (
+                normalize_season_title(show_name),
+                normalize_season_title(season_name),
+            ) if part
+        )
+        if _titles_match(original_normalized, show_season):
+            return True
+
+    original_remainder = _strip_leading_show_name(
+        original_title, show_names,
+    )
+    season_remainder = _strip_leading_show_name(
+        season_name, show_names,
+    )
+    return _titles_match(original_remainder, season_remainder)
+
+
+def short_name_matches(original_title, candidate):
+    show_names = [
+        candidate.get(field)
+        for field in ("name", "title", "original_name", "native_name")
+        if candidate.get(field)
+    ]
+    original_words = _title_words(original_title)
+    for show_name in show_names:
+        show_words = _title_words(show_name)
+        if not show_words:
+            continue
+        if len(show_words) >= 2 and (
+            original_words[:len(show_words)] == show_words
+            or _titles_match(
+                " ".join(original_words[:len(show_words)]),
+                " ".join(show_words),
+            )
+        ):
+            return True
+    return False
+
+
 class ShowResolver:
     def __init__(
         self, key, language, overrides_path=None, client_factory=None,
@@ -398,6 +509,11 @@ class ShowResolver:
             trace.trace_stage(
                 title, "top_candidates", lambda: ranked[:5],
             )
+            return [
+                row["candidate"].get("id")
+                for row in ranked
+                if isinstance(row["candidate"].get("id"), int)
+            ]
 
         for query, _search_year in queries:
             key = query.casefold()
@@ -418,6 +534,80 @@ class ShowResolver:
             if row["confidence"] >= 0.85
         ]
         if not rows:
+            if (
+                isinstance(season_number, int)
+                and isinstance(episode_number, int)
+            ):
+                fallback_ids = set()
+                for shortened in trailing_short_titles(title):
+                    for show_id in find_candidates(shortened) or []:
+                        fallback_ids.add(show_id)
+
+                fallback_rows = [
+                    row for show_id, row in ranked_candidates.items()
+                    if show_id in fallback_ids
+                ]
+                fallback_rows.sort(
+                    key=lambda row: (
+                        row["displayed_score"],
+                        row["confidence"],
+                        row["year_match"],
+                        row["popularity"],
+                    ),
+                    reverse=True,
+                )
+                for row in fallback_rows:
+                    candidate = row["candidate"]
+                    show_id = candidate["id"]
+                    details = tmdb.tv(show_id) or {}
+                    season_names = [
+                        season.get("name")
+                        for season in details.get("seasons") or []
+                        if season.get("season_number") == season_number
+                        and season.get("name")
+                    ]
+                    season_data = tmdb.season(show_id, season_number) or {}
+                    if season_data.get("name"):
+                        season_names.append(season_data["name"])
+                    episode_exists = any(
+                        episode.get("episode_number") == episode_number
+                        for episode in season_data.get("episodes") or []
+                    )
+                    if episode_exists and any(
+                        season_title_matches(
+                            title, candidate, season_name,
+                        )
+                        for season_name in season_names
+                    ):
+                        candidate = dict(candidate)
+                        candidate["_season_subtitle_match"] = True
+                        return ShowResult(
+                            ShowState.RESOLVED,
+                            show_id,
+                            candidate.get("name") or candidate.get("title"),
+                            _year_of(candidate),
+                            1.0,
+                            candidate=candidate,
+                        )
+                for row in fallback_rows:
+                    candidate = row["candidate"]
+                    show_id = candidate["id"]
+                    season_data = tmdb.season(show_id, season_number) or {}
+                    episode_exists = any(
+                        episode.get("episode_number") == episode_number
+                        for episode in season_data.get("episodes") or []
+                    )
+                    if episode_exists and short_name_matches(title, candidate):
+                        candidate = dict(candidate)
+                        candidate["_short_name_match"] = True
+                        return ShowResult(
+                            ShowState.RESOLVED,
+                            show_id,
+                            candidate.get("name") or candidate.get("title"),
+                            _year_of(candidate),
+                            0.5,
+                            candidate=candidate,
+                        )
             return ShowResult(ShowState.NOT_FOUND)
 
         is_anilist = any(
