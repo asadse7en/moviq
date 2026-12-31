@@ -1015,6 +1015,10 @@ class SearchDialog(
         self.app.set_match(
             self.item, choice, "manual", source="manual",
         )
+        if self.is_tv:
+            self.app.apply_manual_tv_match(
+                self.item, choice, dict(self.selected_details),
+            )
         self._close("matched")
 
     def cancel(self):

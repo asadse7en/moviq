@@ -34,7 +34,7 @@ from ..core.formatting import (
 )
 from ..core.matching import (
     _is_generic_title, group_match_items, normalize_search_title, score,
-    tv_match_is_applicable, tv_score,
+    to_tv_choice, tv_match_is_applicable, tv_score,
 )
 from ..core.list_filter import is_error_item, matches_list_filter
 from ..core.match_pipeline import match_movie_items, match_tv_items
@@ -45,7 +45,7 @@ from ..core.undo_journal import UndoJournal, read_ops
 from ..core import network_state
 from ..core.providers.ids import display_id, provider_of
 from ..core.naming import (
-    NAMING, has_explicit_episode_marker, parse_name, parse_tv_name,
+    NAMING, has_explicit_episode_marker, norm, parse_name, parse_tv_name,
 )
 from ..core.tmdb import (
     MAX_WORKERS, TMDB, TMDBAuthError, TMDBCancelled, TMDBError,
@@ -2828,6 +2828,191 @@ class App:
             )
         self.refresh_row(item)
         self._restore_visible_row_order()
+
+    @staticmethod
+    def _manual_show_folder(item):
+        path = Path(getattr(item, "path", ""))
+        root = Path(getattr(item, "root", path.parent))
+        try:
+            relative = path.relative_to(root)
+        except ValueError:
+            return path.parent
+        for part in relative.parts[:-1]:
+            if (
+                norm(part)
+                and norm(part) not in (
+                    "tv", "tvs", "shows", "series", "television",
+                )
+                and not re.fullmatch(
+                    r"(?i)(?:season|series|s)[ ._-]*\d{1,2}", part,
+                )
+            ):
+                return root / part
+        return root
+
+    def _remove_manual_queue_items(self, items):
+        if not getattr(self, "_manual_match_active", False):
+            return
+        removed = {getattr(item, "iid", None) for item in items}
+        removed.discard(None)
+        if not removed:
+            return
+        current_iid = getattr(self._manual_match_current, "iid", None)
+        self._manual_match_queue = [
+            iid for iid in self._manual_match_queue if iid not in removed
+        ]
+        for iid in removed:
+            self._manual_match_queue_items.pop(iid, None)
+        if current_iid in self._manual_match_queue:
+            self._manual_match_index = (
+                self._manual_match_queue.index(current_iid) + 1
+            )
+
+    def apply_manual_tv_match(self, source_item, choice, selected_details):
+        """Apply a successful manual TV choice to matching TV files."""
+        if getattr(source_item, "media_type", None) != "tv":
+            return
+        show_id = choice.get("id")
+        if not isinstance(show_id, int) or isinstance(show_id, bool):
+            return
+
+        source_title = norm(
+            getattr(source_item, "show_title", None)
+            or getattr(source_item, "query", None)
+        )
+        source_folder = self._manual_show_folder(source_item)
+        if not source_title:
+            return
+
+        candidates = []
+        for item in getattr(self, "items", ()):
+            if item is source_item:
+                continue
+            if getattr(item, "media_type", None) != "tv":
+                continue
+            if item.status == "done":
+                continue
+            if getattr(item, "match_source", None) == "manual":
+                continue
+            item_title = norm(
+                getattr(item, "show_title", None)
+                or getattr(item, "query", None)
+            )
+            if item_title != source_title:
+                continue
+            item_folder = self._manual_show_folder(item)
+            try:
+                same_folder = norm(source_folder.name) == norm(item_folder.name)
+            except AttributeError:
+                same_folder = False
+            if not same_folder:
+                continue
+            season = getattr(item, "season_number", None)
+            episode = getattr(item, "episode_number", None)
+            if not isinstance(season, int) or not isinstance(episode, int):
+                continue
+            candidates.append(item)
+
+        if not candidates:
+            return
+
+        auto_candidates = [
+            item for item in candidates if item.status == "auto"
+        ]
+        self._remove_manual_queue_items(auto_candidates)
+
+        tmdb = self.tmdb()
+        season_cache = {}
+
+        def load_and_apply():
+            for item in candidates:
+                season = item.season_number
+                if season not in season_cache:
+                    try:
+                        season_cache[season] = tmdb.season(show_id, season) or {}
+                    except Exception:
+                        logging.getLogger(__name__).exception(
+                            "Could not load season %s for Manual Match.",
+                            season,
+                        )
+                        season_cache[season] = None
+
+            def update_ui():
+                matched = []
+                for item in candidates:
+                    season = getattr(item, "season_number", None)
+                    episode = getattr(item, "episode_number", None)
+                    episode_end = getattr(item, "episode_end_number", None)
+                    season_data = season_cache.get(season)
+                    episodes = (
+                        (season_data or {}).get("episodes") or []
+                        if season_data is not None else []
+                    )
+                    by_number = {
+                        ep.get("episode_number"): ep
+                        for ep in episodes
+                        if isinstance(ep, dict)
+                    }
+                    start_episode = by_number.get(episode)
+                    if not isinstance(start_episode, dict):
+                        continue
+                    title = start_episode.get("name")
+                    if isinstance(episode_end, int) and episode_end > episode:
+                        ranged_titles = []
+                        for number in range(episode, episode_end + 1):
+                            ranged_episode = by_number.get(number)
+                            ranged_title = (
+                                ranged_episode.get("name")
+                                if isinstance(ranged_episode, dict) else None
+                            )
+                            if not ranged_title:
+                                break
+                            ranged_titles.append(ranged_title)
+                        if len(ranged_titles) != episode_end - episode + 1:
+                            continue
+                        title = " & ".join(ranged_titles)
+
+                    item_choice = to_tv_choice(
+                        selected_details,
+                        season,
+                        episode,
+                        title or (f"Episode {episode:02d}"),
+                        episode_end if (
+                            isinstance(episode_end, int)
+                            and episode_end > episode
+                        ) else None,
+                    )
+                    item_choice["genres"] = selected_details.get("genres", [])
+
+                    if getattr(self, "_manual_match_active", False):
+                        before_items = {
+                            record["item"] for record in self._manual_match_before
+                        }
+                        if item not in before_items:
+                            self._manual_match_before.append(
+                                self._capture_record(item)
+                            )
+                        self._manual_match_saved.add(item)
+
+                    item._pending_manual_show = (
+                        item_choice,
+                        copy.deepcopy(selected_details),
+                    )
+                    self.set_match(
+                        item, item_choice, "manual", source="manual",
+                    )
+                    matched.append(item)
+
+                self._remove_manual_queue_items(matched)
+
+            self.root.after(0, update_ui)
+
+        thread = threading.Thread(
+            target=load_and_apply,
+            name="moviq-manual-tv-match",
+            daemon=True,
+        )
+        thread.start()
 
     # ---- matching (background thread) -------------------------------------
     @staticmethod
