@@ -1534,6 +1534,7 @@ class SearchDialogInputTests(unittest.TestCase):
             is_tv=True,
             item=item,
             app=SimpleNamespace(
+                apply_manual_tv_match=lambda *args: None,
                 set_match=lambda *args, **kwargs: saved.append(
                     (args, kwargs),
                 ),
